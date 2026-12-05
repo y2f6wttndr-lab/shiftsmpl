@@ -1,0 +1,229 @@
+name: Build TAMBOUR standalone (iOS)
+
+on:
+  push:
+    branches: [main, UI-SKIN]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: 'Configuration de build'
+        required: true
+        default: 'Release'
+        type: choice
+        options: [Debug, Release]
+      archive:
+        description: 'Générer une archive .ipa (nécessite les secrets de signature)'
+        required: true
+        default: false
+        type: boolean
+
+env:
+  NODE_VERSION: '20'
+  XCODE_VERSION: '16.2'
+  SCHEME: 'App'                    # nom du scheme Xcode Capacitor
+  WORKSPACE: 'ios/App/App.xcworkspace'
+  BUNDLE_ID: 'com.tambour.sampler' # à ajuster
+
+jobs:
+  # ---------------------------------------------------------------
+  # 1) Vérifications web + moteur (rapide, pas de runner macOS)
+  # ---------------------------------------------------------------
+  web-check:
+    name: Web — lint + tests moteur
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Installer les dépendances
+        run: npm ci
+
+      - name: Lint (si configuré)
+        run: npm run lint --if-present
+
+      - name: Tests moteur (sources/moteur)
+        run: npm test --if-present
+
+      - name: Vérifier la taille du SVG (contrainte < 200 Ko, cf. cahier §5)
+        run: |
+          set -e
+          LIMIT=204800
+          for f in $(find www -name '*.svg' -not -path '*/textures/*'); do
+            SZ=$(stat -c%s "$f")
+            if [ "$SZ" -gt "$LIMIT" ]; then
+              echo "❌ SVG trop lourd : $f ($SZ octets > $LIMIT)"; exit 1
+            fi
+          done
+          echo "✅ SVG sous la limite"
+
+  # ---------------------------------------------------------------
+  # 2) Build iOS (simulateur — pas de signature requise)
+  # ---------------------------------------------------------------
+  build-ios-simulator:
+    name: iOS — build simulateur
+    runs-on: macos-14
+    needs: web-check
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Sélectionner Xcode
+        run: sudo xcode-select -s /Applications/Xcode_${{ env.XCODE_VERSION }}.app
+
+      - name: Installer les dépendances
+        run: npm ci
+
+      - name: Synchroniser Capacitor
+        run: npx cap sync ios
+
+      - name: Résoudre les dépendances Swift Package / CocoaPods
+        run: |
+          cd ios/App
+          if [ -f Podfile ]; then
+            pod install --repo-update
+          fi
+
+      - name: Build (simulateur, sans signature)
+        run: |
+          xcodebuild \
+            -workspace ${{ env.WORKSPACE }} \
+            -scheme ${{ env.SCHEME }} \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            CODE_SIGNING_ALLOWED=NO \
+            clean build | xcpretty
+
+      - name: Upload des logs en cas d'échec
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-logs
+          path: |
+            ~/Library/Logs/gym/*.log
+            *.log
+
+  # ---------------------------------------------------------------
+  # 3) Archive .ipa (signée) — uniquement sur tag ou dispatch manuel
+  # ---------------------------------------------------------------
+  archive-ipa:
+    name: iOS — archive .ipa signée
+    if: >
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.archive == true)
+    runs-on: macos-14
+    needs: web-check
+    environment: ios-release   # permet d'exiger une approbation manuelle
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Sélectionner Xcode
+        run: sudo xcode-select -s /Applications/Xcode_${{ env.XCODE_VERSION }}.app
+
+      - name: Installer les dépendances
+        run: npm ci
+
+      - name: Synchroniser Capacitor
+        run: npx cap sync ios
+
+      - name: Pods
+        run: |
+          cd ios/App
+          if [ -f Podfile ]; then pod install --repo-update; fi
+
+      # --- Signature : import du certificat P12 + provisioning profile ---
+      - name: Importer le certificat de distribution
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          CERT_PATH=$RUNNER_TEMP/build_certificate.p12
+          KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
+          echo -n "$BUILD_CERTIFICATE_BASE64" | base64 --decode -o $CERT_PATH
+          security create-keychain -p "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
+          security set-keychain-settings -lut 21600 $KEYCHAIN_PATH
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" $KEYCHAIN_PATH
+          security import $CERT_PATH -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k $KEYCHAIN_PATH
+          security list-keychain -d user -s $KEYCHAIN_PATH
+
+      - name: Importer le provisioning profile
+        env:
+          PROVISIONING_PROFILE_BASE64: ${{ secrets.PROVISIONING_PROFILE_BASE64 }}
+        run: |
+          PP_PATH=$RUNNER_TEMP/profile.mobileprovision
+          echo -n "$PROVISIONING_PROFILE_BASE64" | base64 --decode -o $PP_PATH
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          cp $PP_PATH ~/Library/MobileDevice/Provisioning\ Profiles/
+
+      - name: Archive + export IPA
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          METHOD: ${{ secrets.EXPORT_METHOD }} # app-store / ad-hoc / development
+        run: |
+          xcodebuild \
+            -workspace ${{ env.WORKSPACE }} \
+            -scheme ${{ env.SCHEME }} \
+            -configuration ${{ github.event_name == 'workflow_dispatch' && inputs.configuration || 'Release' }} \
+            -destination 'generic/platform=iOS' \
+            -archivePath $RUNNER_TEMP/App.xcarchive \
+            archive | xcpretty
+
+          cat > $RUNNER_TEMP/ExportOptions.plist <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>${METHOD}</string>
+            <key>teamID</key><string>${TEAM_ID}</string>
+            <key>signingStyle</key><string>manual</string>
+          </dict></plist>
+          EOF
+
+          xcodebuild -exportArchive \
+            -archivePath $RUNNER_TEMP/App.xcarchive \
+            -exportPath $RUNNER_TEMP/export \
+            -exportOptionsPlist $RUNNER_TEMP/ExportOptions.plist | xcpretty
+
+      - name: Uploader l'IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: tambour-ios-ipa
+          path: ${{ runner.temp }}/export/*.ipa
+          retention-days: 30
+
+  # ---------------------------------------------------------------
+  # 4) Publication GitHub Release (sur tag v*)
+  # ---------------------------------------------------------------
+  release:
+    name: Publier la release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    needs: archive-ipa
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: tambour-ios-ipa
+          path: dist
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.ipa
+          generate_release_notes: true
